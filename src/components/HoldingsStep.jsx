@@ -45,6 +45,105 @@ function createEmptyForm() {
   };
 }
 
+function parseRocTwseDate(dateText) {
+  const parts = String(dateText).split('/');
+  if (parts.length !== 3) return null;
+  const year = Number(parts[0]) + 1911;
+  const month = Number(parts[1]);
+  const day = Number(parts[2]);
+  if (!year || !month || !day) return null;
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+async function fetchTwseMarketPrice(symbol, targetDate) {
+  const date = new Date(`${targetDate}T12:00:00Z`);
+  if (Number.isNaN(date.getTime())) throw new Error('交易日期格式錯誤');
+  const month = `${date.getUTCFullYear()}${String(date.getUTCMonth() + 1).padStart(2, '0')}01`;
+  const url =
+    `https://www.twse.com.tw/exchangeReport/STOCK_DAY` +
+    `?response=json&date=${month}&stockNo=${encodeURIComponent(symbol)}`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('證交所連線失敗');
+  const json = await response.json();
+  if (!Array.isArray(json?.data) || json.data.length === 0) {
+    throw new Error('證交所查無該標的');
+  }
+
+  const rows = json.data
+    .map((row) => ({
+      date: parseRocTwseDate(row[0]),
+      price: Number(String(row[6] || '').replace(/,/g, '')),
+    }))
+    .filter((row) => row.date && Number.isFinite(row.price))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const exact = rows.find((row) => row.date === targetDate);
+  if (exact) return { ...exact, source: '證交所 TWSE' };
+  const previous = [...rows].reverse().find((row) => row.date <= targetDate);
+  if (previous) return { ...previous, source: '證交所 TWSE（最近交易日）' };
+  throw new Error('證交所查無該日收盤價');
+}
+
+async function fetchYahooMarketPrice(symbol, market, targetDate) {
+  const ticker = market === 'TW' && !symbol.includes('.')
+    ? `${symbol}.TW`
+    : symbol;
+  const targetMs = Date.parse(`${targetDate}T00:00:00Z`);
+  if (Number.isNaN(targetMs)) throw new Error('交易日期格式錯誤');
+  const period1 = Math.floor((targetMs - 14 * 86400000) / 1000);
+  const period2 = Math.floor((targetMs + 14 * 86400000) / 1000);
+  const url =
+    `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}` +
+    `?period1=${period1}&period2=${period2}&interval=1d&includePrePost=false`;
+  const response = await fetch(url);
+  if (!response.ok) throw new Error('Yahoo 公開資料連線失敗');
+  const json = await response.json();
+  const result = json?.chart?.result?.[0];
+  if (!result || !Array.isArray(result.timestamp)) {
+    throw new Error('Yahoo 查無該標的');
+  }
+
+  const offset = result.meta?.gmtoffset || 0;
+  const closes = result.indicators?.quote?.[0]?.close || [];
+  const rows = result.timestamp
+    .map((timestamp, index) => {
+      const date = new Date((timestamp + offset) * 1000);
+      const y = date.getUTCFullYear();
+      const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(date.getUTCDate()).padStart(2, '0');
+      const price = closes[index];
+      return {
+        date: `${y}-${m}-${d}`,
+        price: typeof price === 'number' ? price : null,
+      };
+    })
+    .filter((row) => row.date && Number.isFinite(row.price))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const exact = rows.find((row) => row.date === targetDate);
+  if (exact) return { ...exact, source: ticker };
+  const following = rows.find((row) => row.date >= targetDate);
+  if (following) return { ...following, source: `${ticker}（最近交易日）` };
+  throw new Error('Yahoo 查無該日收盤價');
+}
+
+async function fetchPublicMarketPrice(symbol, market, targetDate) {
+  if (market === 'TW') {
+    try {
+      return await fetchTwseMarketPrice(symbol, targetDate);
+    } catch (twseError) {
+      try {
+        return await fetchYahooMarketPrice(symbol, market, targetDate);
+      } catch (yahooError) {
+        throw new Error(
+          `${twseError.message}；${yahooError.message}`
+        );
+      }
+    }
+  }
+  return fetchYahooMarketPrice(symbol, market, targetDate);
+}
+
 export default function HoldingsStep({
   holdings,
   usdToTwd,
@@ -188,33 +287,27 @@ export default function HoldingsStep({
     const timer = window.setTimeout(async () => {
       setMarketPriceStatus('查詢公開收盤價中');
       try {
-        const response = await fetch('/api/market-price', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            market: form.market,
-            symbol,
-            date: form.recordedDate,
-          }),
-        });
-        const json = await response.json();
+        const result = await fetchPublicMarketPrice(
+          symbol,
+          form.market,
+          form.recordedDate
+        );
         if (cancelled) return;
-        if (!response.ok || json.error) {
-          setForm((prev) => ({ ...prev, currentPrice: '' }));
-          setMarketPriceStatus(json.error || '無法取得公開收盤價');
-          return;
-        }
         setForm((prev) => ({
           ...prev,
-          currentPrice: String(json.price),
+          currentPrice: String(result.price),
         }));
         setMarketPriceStatus(
-          `${json.source === 'TWSE' ? '證交所' : json.source || '公開資料'}：${json.date}`
+          `${result.source}：${result.date}`
         );
-      } catch {
+      } catch (error) {
         if (!cancelled) {
           setForm((prev) => ({ ...prev, currentPrice: '' }));
-          setMarketPriceStatus('無法連線查詢公開收盤價');
+          setMarketPriceStatus(
+            error instanceof Error
+              ? error.message
+              : '無法連線查詢公開收盤價'
+          );
         }
       }
     }, 350);
