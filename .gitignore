@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+HANDOFF.md
+.env
+.env.*
+*.local
+*.log
